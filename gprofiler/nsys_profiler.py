@@ -79,22 +79,18 @@ def nsys_gpu_metrics_frequency(frequency: Optional[int]) -> int:
 
 
 def nsys_gpu_metrics_args(frequency: Optional[int] = None, max_processes: Optional[int] = None) -> List[str]:
-    """Map the console frequency and process cap onto `nsys start`.
+    """Map the console frequency onto `nsys start`.
 
     `--gpu-metrics-frequency` is the GPU counter sample rate. nsys ignores it
-    unless `--gpu-metrics-devices` is set too. A positive max-process cap keeps
-    those counters on the launched workload's GPUs (`cuda-visible`). Zero or a
-    negative cap matches the CPU profilers and means no limit, so the devices
-    are `all`. nsys has no process-count switch; the capture is already one
-    launched session.
+    unless `--gpu-metrics-devices` is set on the same `nsys start`. Devices are
+    ``all``: Nsight Systems 2026.3.2 rejects ``cuda-visible``, which a positive
+    process cap used to select. ``all`` names every GPU on the host. The process
+    cap stays on the CPU profilers; nsys has no process-count switch, and the
+    capture is already one launched session.
     """
-    try:
-        cap = int(max_processes) if max_processes is not None else 10
-    except (TypeError, ValueError):
-        cap = 10
-    devices = "all" if cap <= 0 else "cuda-visible"
+    del max_processes  # CPU profiler cap; not a device selector this nsys accepts
     return [
-        f"--gpu-metrics-devices={devices}",
+        "--gpu-metrics-devices=all",
         f"--gpu-metrics-frequency={nsys_gpu_metrics_frequency(frequency)}",
     ]
 

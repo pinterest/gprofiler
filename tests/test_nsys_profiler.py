@@ -606,7 +606,7 @@ def test_start_attaches_to_the_client_session_and_stop_uses_the_same_name(tmp_pa
     start = next(cmd for cmd in seen if cmd[1] == "start")
     assert "--session=gprofiler-cuda-burn" in start
     assert "-s" in start and start[start.index("-s") + 1] == "none"
-    assert "--gpu-metrics-devices=cuda-visible" in start
+    assert "--gpu-metrics-devices=all" in start
     assert "--gpu-metrics-frequency=11" in start
     status = next(cmd for cmd in seen if cmd[1] == "status")
     assert status == [str(nsys), "status", "--session=gprofiler-cuda-burn"]
@@ -948,7 +948,7 @@ def test_gpu_metrics_use_console_frequency_and_process_cap():
     assert nsys_gpu_metrics_frequency(1) == 10
     assert nsys_gpu_metrics_frequency(500_000) == 200_000
     assert nsys_gpu_metrics_args(49, 10) == [
-        "--gpu-metrics-devices=cuda-visible",
+        "--gpu-metrics-devices=all",
         "--gpu-metrics-frequency=49",
     ]
     assert nsys_gpu_metrics_args(11, 0) == [
