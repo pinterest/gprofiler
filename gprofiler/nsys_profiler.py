@@ -79,7 +79,7 @@ def nsys_gpu_metrics_frequency(frequency: Optional[int]) -> int:
 
 
 def nsys_gpu_metrics_args(frequency: Optional[int] = None, max_processes: Optional[int] = None) -> List[str]:
-    """Map the console frequency onto `nsys start`.
+    """Map the console frequency onto `nsys start` when a GPU counter is free.
 
     `--gpu-metrics-frequency` is the GPU counter sample rate. nsys ignores it
     unless `--gpu-metrics-devices` is set on the same `nsys start`. Devices are
@@ -93,6 +93,67 @@ def nsys_gpu_metrics_args(frequency: Optional[int] = None, max_processes: Option
         "--gpu-metrics-devices=all",
         f"--gpu-metrics-frequency={nsys_gpu_metrics_frequency(frequency)}",
     ]
+
+
+def gpu_metrics_counters_available(help_text: str) -> bool:
+    """True when `nsys profile --gpu-metrics-devices=help` lists a GPU that can be sampled.
+
+    The help command exits 0 even when every GPU is busy or unauthorized. A device
+    counts only inside the "Possible --gpu-metrics-devices values" section, and
+    only when its id is numeric. `all`, `cuda-visible`, and `none` are switches,
+    not GPUs. "Already under profiling" and "Insufficient privilege" live in the
+    unsupported section and do not make a counter available.
+    """
+    in_possible = False
+    for raw in help_text.splitlines():
+        line = raw.strip()
+        lower = line.lower()
+        if lower.startswith("possible --gpu-metrics-devices"):
+            in_possible = True
+            continue
+        if not in_possible or not line:
+            continue
+        if lower.startswith("some gpus") or lower.startswith("see the user guide"):
+            break
+        device_id = line.split(":", 1)[0].strip()
+        if device_id.isdigit():
+            return True
+    return False
+
+
+def nsys_gpu_counter_status(nsys: Path) -> tuple:
+    """Return whether a counter is free, and a short reason when it is not.
+
+    The inventory runs in the same namespace as `nsys start`.
+    """
+    proc = _exec_nsys([str(nsys), "profile", "--gpu-metrics-devices=help"], timeout=30)
+    if proc is None:
+        return False, "GPU metrics help failed"
+    text = _nsys_text(proc)
+    if gpu_metrics_counters_available(text):
+        return True, ""
+    reason = next((line.strip() for line in text.splitlines() if line.strip()), "no device listed")
+    return False, reason
+
+
+def nsys_gpu_metrics_start_args(
+    nsys: Path,
+    frequency: Optional[int] = None,
+    max_processes: Optional[int] = None,
+) -> List[str]:
+    """Flags for `nsys start`, or none when no counter can be sampled.
+
+    Both flags stay together. Frequency is ignored without devices, and a device
+    set with no eligible GPU makes Nsight Systems 2026.3.2 reject the whole
+    start, including the CUDA trace. The launch already chose that trace.
+    """
+    available, reason = nsys_gpu_counter_status(nsys)
+    if not available:
+        logger.info("nsys start path: CUDA trace only, no GPU counters (%s)", reason)
+        return []
+    args = nsys_gpu_metrics_args(frequency, max_processes)
+    logger.info("nsys start path: CUDA trace plus GPU counters (%s)", " ".join(args))
+    return args
 
 
 class _NsysLaunchTarget(NamedTuple):
@@ -823,7 +884,7 @@ class NsysLaunchSession:
                 cmd.extend(["-s", "process-tree", "-b", "dwarf"])
             else:
                 cmd.extend(["-s", "none"])
-            cmd.extend(nsys_gpu_metrics_args(frequency, max_processes))
+            cmd.extend(nsys_gpu_metrics_start_args(nsys, frequency, max_processes))
             proc = _exec_nsys(cmd, timeout=60)
             if proc is None or proc.returncode != 0:
                 logger.error(

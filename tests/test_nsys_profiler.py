@@ -36,6 +36,7 @@ from gprofiler.nsys_profiler import (
     generate_nsys_timeline_html,
     host_nsys_argv,
     load_callchains_from_sqlite,
+    gpu_metrics_counters_available,
     nsys_gpu_metrics_args,
     nsys_gpu_metrics_frequency,
     nsys_stats_to_collapsed,
@@ -519,13 +520,27 @@ def test_nsys_trace_to_timeline_events_none_when_empty(tmp_path: Path, monkeypat
     assert nsys_trace_to_timeline_events(nsys, rep, tmp_path / "work") is None
 
 
-def _install_session_nsys(tmp_path: Path, monkeypatch, seen: list):
+_GPU_METRICS_HELP_AVAILABLE = b"""Possible --gpu-metrics-devices values are:
+    0: Ada AD102 | NVIDIA L40S PCI[0000:34:00.0]
+    all: Select all supported GPUs
+    none: Disable GPU Metrics [Default]
+"""
+
+_GPU_METRICS_HELP_BUSY = b"""GPU Metrics: None of the installed GPUs are supported:
+	Ada AD102 | NVIDIA L40S PCI[0000:34:00.0] - Already under profiling
+See the user guide: https://docs.nvidia.com/nsight-systems/UserGuide/index.html#gpu-metrics
+"""
+
+
+def _install_session_nsys(tmp_path: Path, monkeypatch, seen: list, metrics_help: bytes = _GPU_METRICS_HELP_AVAILABLE):
     nsys = tmp_path / "nsys"
     nsys.write_text("#!/bin/sh\n")
     nsys.chmod(0o755)
 
     def fake_run(cmd, **kwargs):
         seen.append(list(cmd))
+        if cmd[1] == "profile" and "--gpu-metrics-devices=help" in cmd:
+            return mock.Mock(returncode=0, stdout=metrics_help)
         if cmd[1] == "status":
             return mock.Mock(returncode=0, stdout=b"collecting data\n")
         if cmd[1] == "start":
@@ -941,6 +956,54 @@ def test_list_nsys_sessions_clears_report_when_list_fails(monkeypatch):
     )
     assert list_nsys_sessions() == []
     reset_nsys_sessions_cache()
+
+
+def test_gpu_metrics_help_requires_a_listed_device():
+    available = """Possible --gpu-metrics-devices values are:
+    1: Turing TU104 | GeForce RTX 2070 SUPER PCI[0000:65:00.0]
+    all: Select all supported GPUs
+    cuda-visible: Select GPUs that match CUDA_VISIBLE_DEVICES
+    none: Disable GPU Metrics [Default]
+Some GPUs are not supported:
+    0: Volta GV100 | Quadro GV100 PCI[0000:17:00.0]
+"""
+    busy = """GPU Metrics: None of the installed GPUs are supported:
+	Ada AD102 | NVIDIA L40S PCI[0000:34:00.0] - Already under profiling
+"""
+    denied = """GPU Metrics: None of the installed GPUs are supported:
+	Ampere GA102 | NVIDIA A10G PCI[0000:00:1e.0] - Insufficient privilege
+"""
+    assert gpu_metrics_counters_available(available)
+    assert not gpu_metrics_counters_available(busy)
+    assert not gpu_metrics_counters_available(denied)
+    assert not gpu_metrics_counters_available("ok")
+
+
+def test_start_omits_gpu_metrics_when_counters_are_busy(tmp_path: Path, monkeypatch):
+    reset_nsys_launch_session()
+    seen = []
+    _install_session_nsys(tmp_path, monkeypatch, seen, metrics_help=_GPU_METRICS_HELP_BUSY)
+
+    import threading
+
+    stop = threading.Event()
+    stop.set()
+    html = collect_nsys_adhoc_html(
+        duration_sec=30,
+        work_dir=str(tmp_path / "work"),
+        stop_event=stop,
+        generate_html_fn=lambda collapsed: "<html>gpu</html>",
+        capture_mode="launch",
+        frequency=11,
+    )
+    assert html == "<html>gpu</html>"
+    help_cmd = next(cmd for cmd in seen if "--gpu-metrics-devices=help" in cmd)
+    start = next(cmd for cmd in seen if cmd[1] == "start")
+    assert seen.index(help_cmd) < seen.index(start)
+    assert "--session=gprofiler-cuda-burn" in start
+    assert "-s" in start and start[start.index("-s") + 1] == "none"
+    assert not any(arg.startswith("--gpu-metrics-") for arg in start)
+    reset_nsys_launch_session()
 
 
 def test_gpu_metrics_use_console_frequency_and_process_cap():
