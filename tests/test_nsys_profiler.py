@@ -163,23 +163,42 @@ def test_workload_env_unsets_when_only_mei(monkeypatch):
 
 
 def test_nsys_stats_to_collapsed_uses_kern(tmp_path: Path, monkeypatch):
+    import sqlite3
+
     nsys = tmp_path / "nsys"
     nsys.write_text("#!/bin/sh\n")
     nsys.chmod(0o755)
     rep = tmp_path / "cap.nsys-rep"
     rep.write_bytes(b"fake")
+    seen = []
 
     def fake_run(cmd, **kwargs):
-        # Write kern CSV where nsys_stats_to_collapsed looks
-        out_prefix = Path(cmd[cmd.index("-o") + 1])
-        csv_path = Path(str(out_prefix) + "_cuda_gpu_kern_sum.csv")
-        csv_path.write_text(KERN_CSV)
+        seen.append(list(cmd))
+        assert "stats" not in cmd
+        out = Path(cmd[cmd.index("--output") + 1])
+        con = sqlite3.connect(out)
+        con.executescript(
+            """
+            CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+                start INTEGER, end INTEGER, demangledName INTEGER
+            );
+            INSERT INTO StringIds VALUES (1, 'burn(float *, int, int)');
+            INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES
+                (0, 20000000, 1), (20000000, 28918591, 1);
+            """
+        )
+        con.commit()
+        con.close()
         return mock.Mock(returncode=0, stdout=b"ok")
 
     monkeypatch.setattr("gprofiler.nsys_profiler.subprocess.run", fake_run)
     collapsed = nsys_stats_to_collapsed(nsys, rep, tmp_path / "work")
     assert collapsed is not None
     assert "cuda_kernel;burn" in collapsed
+    assert collapsed.split()[-1] == "28918"
+    tables = seen[0][seen[0].index("--tables") + 1]
+    assert tables == "CUPTI_ACTIVITY_KIND_KERNEL,StringIds"
 
 
 def test_parse_trace_csv_gpu():
@@ -384,6 +403,45 @@ def test_run_nsys_capture_keeps_report_on_workload_exit_code(tmp_path: Path, mon
     assert rep == tmp_path / "cap.nsys-rep"
 
 
+def test_summarize_event_csv_sums_by_name_and_merges_shared_strings(tmp_path: Path):
+    import sqlite3
+
+    from gprofiler.nsys_kernel_summary import KERNEL_NAME_ID_COLUMN, KERNEL_TABLE, summarize_event_csv
+
+    db = tmp_path / "kern.sqlite"
+    con = sqlite3.connect(db)
+    con.executescript(
+        """
+        CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT);
+        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+            start INTEGER, end INTEGER, demangledName INTEGER
+        );
+        INSERT INTO StringIds VALUES (1, 'gemm'), (2, 'gemm');
+        INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 10, 1), (10, 25, 2);
+        """
+    )
+    con.commit()
+    con.close()
+
+    text = summarize_event_csv(db, KERNEL_TABLE, KERNEL_NAME_ID_COLUMN)
+    assert text is not None
+    assert "Total Time (ns),Instances,Name" in text
+    assert "25,2,gemm" in text.replace(" ", "")
+
+
+def test_summarize_event_csv_missing_table(tmp_path: Path):
+    import sqlite3
+
+    from gprofiler.nsys_kernel_summary import summarize_event_csv
+
+    db = tmp_path / "empty.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT)")
+    con.commit()
+    con.close()
+    assert summarize_event_csv(db, "CUPTI_ACTIVITY_KIND_KERNEL", "demangledName") is None
+
+
 def test_export_stats_csv_ignores_previous_capture_csv(tmp_path: Path, monkeypatch):
     rep = tmp_path / "gprofiler_nsys_capture.nsys-rep"
     rep.write_bytes(b"fake")
@@ -545,6 +603,24 @@ def _install_session_nsys(tmp_path: Path, monkeypatch, seen: list, metrics_help:
             return mock.Mock(returncode=0, stdout=b"collecting data\n")
         if cmd[1] == "start":
             Path(str(cmd[cmd.index("-o") + 1]) + ".nsys-rep").write_bytes(b"fake")
+        elif cmd[1] == "export":
+            import sqlite3
+
+            out = Path(cmd[cmd.index("--output") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            con = sqlite3.connect(out)
+            con.executescript(
+                """
+                CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT);
+                CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+                    start INTEGER, end INTEGER, demangledName INTEGER
+                );
+                INSERT INTO StringIds VALUES (1, 'burn(float *, int, int)');
+                INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 28918591, 1);
+                """
+            )
+            con.commit()
+            con.close()
         elif cmd[1] == "stats":
             out_prefix = Path(cmd[cmd.index("-o") + 1])
             out_prefix.parent.mkdir(parents=True, exist_ok=True)

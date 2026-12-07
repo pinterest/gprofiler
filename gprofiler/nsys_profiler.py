@@ -37,6 +37,18 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence
 
+from gprofiler.nsys_kernel_summary import (
+    KERNEL_EXPORT_TABLES,
+    KERNEL_NAME_ID_COLUMN,
+    KERNEL_TABLE,
+    RUNTIME_EXPORT_TABLES,
+    RUNTIME_NAME_ID_COLUMN,
+    RUNTIME_SKIP_COLUMN,
+    RUNTIME_TABLE,
+    export_tables_arg,
+    summarize_event_csv,
+)
+
 logger = logging.getLogger(__name__)
 
 NSYS_DATA_DIRECTORY = "/tmp/gprofiler_nsys"
@@ -1276,13 +1288,98 @@ def _collapsed_from_backtraces(nsys: Path, nsys_rep: Path, work_dir: Path) -> Op
     return collapsed
 
 
+def nsys_export_tables(
+    nsys: Path,
+    nsys_rep: Path,
+    work_dir: Path,
+    tables: Sequence[str],
+    sqlite_name: str,
+) -> Optional[Path]:
+    """Export ``tables`` from ``nsys_rep`` with the launch's own nsys binary.
+
+    The command is the same attachment used for ``nsys start``: nsenter into the
+    already-running ``nsys launch`` namespaces, without restarting that process
+    or installing anything beside it. The SQLite file is then copied back to
+    ``work_dir`` when the launch mount namespace is not this filesystem.
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    _mkdir_in_launch_namespace(work_dir)
+    out = work_dir / sqlite_name
+    out.unlink(missing_ok=True)
+    remote = _remote_path(out)
+    if remote is not None:
+        try:
+            remote.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("could not remove %s in the nsys launch namespace", out, exc_info=True)
+    cmd = [
+        str(nsys),
+        "export",
+        "--type",
+        "sqlite",
+        "--tables",
+        export_tables_arg(tables),
+        "--force-overwrite",
+        "true",
+        "--output",
+        str(out),
+        str(nsys_rep),
+    ]
+    proc = _exec_nsys(cmd, timeout=NSYS_EXPORT_TIMEOUT_SEC)
+    _pull_launch_outputs(work_dir)
+    if proc is None or proc.returncode != 0:
+        if proc is not None:
+            logger.warning(
+                "nsys export --tables=%s failed (rc=%s): %s",
+                ",".join(tables),
+                proc.returncode,
+                (proc.stdout or b"")[-1000:].decode("utf-8", "replace"),
+            )
+        return None
+    if not out.is_file() or out.stat().st_size == 0:
+        logger.warning("nsys export --tables=%s produced no file at %s", ",".join(tables), out)
+        return None
+    return out
+
+
+def _collapsed_from_event_summary(
+    nsys: Path,
+    nsys_rep: Path,
+    work_dir: Path,
+    *,
+    tables: Sequence[str],
+    sqlite_name: str,
+    event_table: str,
+    name_id_column: str,
+    frame_prefix: str,
+    skip_when_set_column: Optional[str] = None,
+) -> Optional[str]:
+    sqlite_path = nsys_export_tables(nsys, nsys_rep, work_dir, tables, sqlite_name)
+    if sqlite_path is None:
+        return None
+    csv_text = summarize_event_csv(
+        sqlite_path,
+        event_table,
+        name_id_column,
+        skip_when_set_column=skip_when_set_column,
+    )
+    if not csv_text:
+        return None
+    return _csv_to_collapsed(csv_text, frame_prefix)
+
+
 def nsys_stats_to_collapsed(
     nsys: Path, nsys_rep: Path, work_dir: Path, with_stacks: bool = False
 ) -> Optional[str]:
-    """Export cuda_gpu_kern_sum (fallback cuda_api_sum) and convert to collapsed stacks.
+    """Build collapsed stacks from kernel time, falling back to CUDA API time.
 
-    With with_stacks=True and a capture that used --cudabacktrace, the lines include
-    the CPU call chain above each kernel so the flamegraph is more than one frame deep.
+    The kernel summary exports only ``CUPTI_ACTIVITY_KIND_KERNEL`` and
+    ``StringIds``, then sums durations in this process. ``nsys stats`` is not
+    used: its median and quartile pass holds every launch in memory.
+
+    With with_stacks=True and a capture that used --cudabacktrace, the lines
+    include the CPU call chain above each kernel so the flamegraph is more
+    than one frame deep.
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     if with_stacks:
@@ -1290,24 +1387,36 @@ def nsys_stats_to_collapsed(
         if deep:
             return deep
 
-    def _export(report: str, out_prefix: Path) -> Optional[str]:
-        return _export_stats_csv(nsys, nsys_rep, work_dir, report, out_prefix)
+    collapsed = _collapsed_from_event_summary(
+        nsys,
+        nsys_rep,
+        work_dir,
+        tables=KERNEL_EXPORT_TABLES,
+        sqlite_name="kernel_events.sqlite",
+        event_table=KERNEL_TABLE,
+        name_id_column=KERNEL_NAME_ID_COLUMN,
+        frame_prefix="gpu;nsys;cuda_kernel",
+    )
+    if collapsed:
+        logger.info("Built collapsed stacks from %s (%d lines)", KERNEL_TABLE, collapsed.count("\n") + 1)
+        return collapsed
 
-    kern_csv = _export("cuda_gpu_kern_sum", work_dir / "kern")
-    if kern_csv:
-        collapsed = _csv_to_collapsed(kern_csv, "gpu;nsys;cuda_kernel")
-        if collapsed:
-            logger.info("Built collapsed stacks from cuda_gpu_kern_sum (%d lines)", collapsed.count("\n") + 1)
-            return collapsed
+    collapsed = _collapsed_from_event_summary(
+        nsys,
+        nsys_rep,
+        work_dir,
+        tables=RUNTIME_EXPORT_TABLES,
+        sqlite_name="runtime_events.sqlite",
+        event_table=RUNTIME_TABLE,
+        name_id_column=RUNTIME_NAME_ID_COLUMN,
+        frame_prefix="gpu;nsys;cuda_api",
+        skip_when_set_column=RUNTIME_SKIP_COLUMN,
+    )
+    if collapsed:
+        logger.info("Built collapsed stacks from %s fallback (%d lines)", RUNTIME_TABLE, collapsed.count("\n") + 1)
+        return collapsed
 
-    api_csv = _export("cuda_api_sum", work_dir / "api")
-    if api_csv:
-        collapsed = _csv_to_collapsed(api_csv, "gpu;nsys;cuda_api")
-        if collapsed:
-            logger.info("Built collapsed stacks from cuda_api_sum fallback (%d lines)", collapsed.count("\n") + 1)
-            return collapsed
-
-    logger.error("No usable nsys stats CSV (cuda_gpu_kern_sum / cuda_api_sum)")
+    logger.error("No usable nsys kernel or CUDA API summary")
     return None
 
 
