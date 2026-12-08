@@ -423,8 +423,9 @@ class GProfiler:
 
     def _run_nsys_capture_background(self) -> None:
         """Collect nsys GPU flamegraph HTML while CPU profilers run."""
+        started = time.monotonic()
         try:
-            from gprofiler.nsys_profiler import collect_nsys_adhoc_html
+            from gprofiler.profilers.nsys import collect_nsys_adhoc_html
 
             # Label the GPU flamegraph with the time actually collected. Stop
             # Profiling can end the session before the configured duration.
@@ -451,8 +452,23 @@ class GProfiler:
                 max_processes=self._profiler_state.max_processes_per_profiler,
             )
             self._nsys_html = html
+            elapsed = time.monotonic() - started
+            if html:
+                logger.info(
+                    "Background nsys GPU capture produced HTML in %.0fs from thread start (%d bytes)",
+                    elapsed,
+                    len(html),
+                )
+            else:
+                logger.info(
+                    "Background nsys GPU capture finished in %.0fs from thread start with no GPU HTML",
+                    elapsed,
+                )
         except Exception:
-            logger.exception("Background nsys GPU capture failed")
+            logger.exception(
+                "Background nsys GPU capture failed after %.0fs",
+                time.monotonic() - started,
+            )
             self._nsys_html = None
 
     def _upload_nsys_rep(self, start_time: datetime.datetime) -> None:
@@ -607,18 +623,44 @@ class GProfiler:
                 logger.info("Generated flamegraph HTML for profile data")
 
         # Prefer nsys GPU HTML for Adhoc when enable_nsys produced a capture.
+        # The upload uses that HTML whenever it is ready inside the wait, so the
+        # plotted flamegraph is the GPU one and the nsys-* Studio tags stay on.
         if self._enable_nsys:
+            from gprofiler.profilers.nsys import NSYS_GPU_HTML_WAIT_SEC, without_nsys_perf_event_tags
+
             if self._nsys_thread is not None and self._nsys_thread.is_alive():
-                logger.info("Waiting for background nsys GPU capture to finish...")
-                self._nsys_thread.join(timeout=max(60, self._duration + 120))
+                logger.info(
+                    "Waiting up to %ds for background nsys GPU capture to finish...",
+                    NSYS_GPU_HTML_WAIT_SEC,
+                )
+                wait_started = time.monotonic()
+                self._nsys_thread.join(timeout=NSYS_GPU_HTML_WAIT_SEC)
+                waited = time.monotonic() - wait_started
+                if self._nsys_thread.is_alive():
+                    logger.warning(
+                        "Background nsys GPU capture still running after %.0fs (budget %ds)",
+                        waited,
+                        NSYS_GPU_HTML_WAIT_SEC,
+                    )
+                else:
+                    logger.info(
+                        "Background nsys GPU capture finished after waiting %.0fs (budget %ds)",
+                        waited,
+                        NSYS_GPU_HTML_WAIT_SEC,
+                    )
             if self._nsys_html:
                 kind = "CPU/GPU timeline" if self._nsys_timeline else "GPU flamegraph"
-                logger.info(f"Using nsys {kind} HTML for upload (preferred over CPU)")
+                logger.info(
+                    "Using nsys %s HTML for upload (%d bytes, preferred over CPU)",
+                    kind,
+                    len(self._nsys_html),
+                )
                 flamegraph_html = self._nsys_html
             else:
-                from gprofiler.nsys_profiler import without_nsys_perf_event_tags
-
-                logger.warning("enable_nsys was set but no GPU HTML was produced; keeping CPU flamegraph if any")
+                logger.warning(
+                    "enable_nsys was set but no GPU HTML was produced within %ds; keeping CPU flamegraph if any",
+                    NSYS_GPU_HTML_WAIT_SEC,
+                )
                 metadata = without_nsys_perf_event_tags(metadata)
 
         if NoopProfiler.is_noop_profiler(self.system_profiler):

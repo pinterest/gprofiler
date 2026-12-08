@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Unit tests for gprofiler.nsys_profiler (no GPU / nsys required)."""
+"""Unit tests for gprofiler.profilers.nsys (no GPU / nsys required)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from unittest import mock
 
 import pytest
 
-from gprofiler.nsys_profiler import (
+from gprofiler.profilers.nsys import (
     _NsysLaunchTarget,
     _csv_to_collapsed,
     _export_stats_csv,
@@ -39,6 +39,8 @@ from gprofiler.nsys_profiler import (
     gpu_metrics_counters_available,
     nsys_gpu_metrics_args,
     nsys_gpu_metrics_frequency,
+    NSYS_EXPORT_TIMEOUT_SEC,
+    NSYS_GPU_HTML_WAIT_SEC,
     nsys_stats_to_collapsed,
     nsys_trace_to_timeline_events,
     list_nsys_sessions,
@@ -192,7 +194,7 @@ def test_nsys_stats_to_collapsed_uses_kern(tmp_path: Path, monkeypatch):
         con.close()
         return mock.Mock(returncode=0, stdout=b"ok")
 
-    monkeypatch.setattr("gprofiler.nsys_profiler.subprocess.run", fake_run)
+    monkeypatch.setattr("gprofiler.profilers.nsys.subprocess.run", fake_run)
     collapsed = nsys_stats_to_collapsed(nsys, rep, tmp_path / "work")
     assert collapsed is not None
     assert "cuda_kernel;burn" in collapsed
@@ -268,7 +270,7 @@ def test_nsys_trace_to_timeline_events(tmp_path: Path, monkeypatch):
         Path(str(out_prefix) + f"_{report}.csv").write_text(csv_text)
         return mock.Mock(returncode=0, stdout=b"ok")
 
-    monkeypatch.setattr("gprofiler.nsys_profiler.subprocess.run", fake_run)
+    monkeypatch.setattr("gprofiler.profilers.nsys.subprocess.run", fake_run)
     events = nsys_trace_to_timeline_events(nsys, rep, tmp_path / "work")
     assert events is not None
     assert len(events["gpu"]) == 2
@@ -358,7 +360,7 @@ def test_run_nsys_capture_backtraces_flags(tmp_path: Path, monkeypatch):
         Path(str(cmd[cmd.index("-o") + 1]) + ".nsys-rep").write_bytes(b"fake")
         return mock.Mock(returncode=0, stdout=b"ok")
 
-    monkeypatch.setattr("gprofiler.nsys_profiler.subprocess.run", fake_run)
+    monkeypatch.setattr("gprofiler.profilers.nsys.subprocess.run", fake_run)
 
     run_nsys_capture(nsys, tmp_path / "a" / "cap", duration_sec=5)
     assert "-s" in seen_cmds[0] and seen_cmds[0][seen_cmds[0].index("-s") + 1] == "none"
@@ -380,7 +382,7 @@ def test_run_nsys_capture_bounds_workload_by_duration(tmp_path: Path, monkeypatc
         Path(str(cmd[cmd.index("-o") + 1]) + ".nsys-rep").write_bytes(b"fake")
         return mock.Mock(returncode=0, stdout=b"ok")
 
-    monkeypatch.setattr("gprofiler.nsys_profiler.subprocess.run", fake_run)
+    monkeypatch.setattr("gprofiler.profilers.nsys.subprocess.run", fake_run)
 
     run_nsys_capture(nsys, tmp_path / "cap", duration_sec=7, workload_cmd=["/gpu/cuda_burn", "600"])
     cmd = seen_cmds[0]
@@ -397,7 +399,7 @@ def test_run_nsys_capture_keeps_report_on_workload_exit_code(tmp_path: Path, mon
         Path(str(cmd[cmd.index("-o") + 1]) + ".nsys-rep").write_bytes(b"fake")
         return mock.Mock(returncode=returncode, stdout=b"ok")
 
-    monkeypatch.setattr("gprofiler.nsys_profiler.subprocess.run", fake_run)
+    monkeypatch.setattr("gprofiler.profilers.nsys.subprocess.run", fake_run)
 
     rep = run_nsys_capture(nsys, tmp_path / "cap", duration_sec=5)
     assert rep == tmp_path / "cap.nsys-rep"
@@ -406,7 +408,7 @@ def test_run_nsys_capture_keeps_report_on_workload_exit_code(tmp_path: Path, mon
 def test_summarize_event_csv_sums_by_name_and_merges_shared_strings(tmp_path: Path):
     import sqlite3
 
-    from gprofiler.nsys_kernel_summary import KERNEL_NAME_ID_COLUMN, KERNEL_TABLE, summarize_event_csv
+    from gprofiler.utils.nsys_kernel_summary import KERNEL_NAME_ID_COLUMN, KERNEL_TABLE, summarize_event_csv
 
     db = tmp_path / "kern.sqlite"
     con = sqlite3.connect(db)
@@ -432,7 +434,7 @@ def test_summarize_event_csv_sums_by_name_and_merges_shared_strings(tmp_path: Pa
 def test_summarize_event_csv_missing_table(tmp_path: Path):
     import sqlite3
 
-    from gprofiler.nsys_kernel_summary import summarize_event_csv
+    from gprofiler.utils.nsys_kernel_summary import summarize_event_csv
 
     db = tmp_path / "empty.sqlite"
     con = sqlite3.connect(db)
@@ -447,11 +449,20 @@ def test_export_stats_csv_ignores_previous_capture_csv(tmp_path: Path, monkeypat
     rep.write_bytes(b"fake")
     (tmp_path / "gpu_trace_cuda_gpu_trace.csv").write_text("Start (ns),Name\n1,stale_kernel\n")
     monkeypatch.setattr(
-        "gprofiler.nsys_profiler.subprocess.run",
+        "gprofiler.profilers.nsys.subprocess.run",
         lambda cmd, **kwargs: mock.Mock(returncode=0, stdout=b"no data"),
     )
 
     assert _export_stats_csv(tmp_path / "nsys", rep, tmp_path, "cuda_gpu_trace", tmp_path / "gpu_trace") is None
+
+
+def test_gpu_html_wait_covers_yu_worst_case():
+    # A 60s capture used to wait max(60, duration + 120) == 180s and uploaded the
+    # CPU flamegraph while the kernel summary was still running. Yu's longest
+    # completed path was 1080s: the kernel export hit its 900s timeout, then the
+    # runtime fallback took 161s. The kernel summary itself finished in 749s.
+    assert NSYS_GPU_HTML_WAIT_SEC == 18 * 60
+    assert NSYS_GPU_HTML_WAIT_SEC >= NSYS_EXPORT_TIMEOUT_SEC + 161
 
 
 def test_without_nsys_perf_event_tags_copies_and_strips():
@@ -473,7 +484,7 @@ def test_without_nsys_perf_event_tags_noop_without_events(metadata):
 def test_run_nsys_capture_nonzero_without_report_fails(tmp_path: Path, monkeypatch):
     nsys = tmp_path / "nsys"
     monkeypatch.setattr(
-        "gprofiler.nsys_profiler.subprocess.run",
+        "gprofiler.profilers.nsys.subprocess.run",
         lambda cmd, **kwargs: mock.Mock(returncode=1, stdout=b"failed"),
     )
 
@@ -499,7 +510,7 @@ def test_nsys_trace_to_timeline_events_with_stacks(tmp_path: Path, monkeypatch):
             Path(str(out_prefix) + f"_{report}.csv").write_text(csv_text)
         return mock.Mock(returncode=0, stdout=b"ok")
 
-    monkeypatch.setattr("gprofiler.nsys_profiler.subprocess.run", fake_run)
+    monkeypatch.setattr("gprofiler.profilers.nsys.subprocess.run", fake_run)
     events = nsys_trace_to_timeline_events(nsys, rep, work, with_stacks=True)
     assert events is not None
     assert len(events["stacks"]) == 2
@@ -574,7 +585,7 @@ def test_nsys_trace_to_timeline_events_none_when_empty(tmp_path: Path, monkeypat
     def fake_run(cmd, **kwargs):
         return mock.Mock(returncode=1, stdout=b"no data")
 
-    monkeypatch.setattr("gprofiler.nsys_profiler.subprocess.run", fake_run)
+    monkeypatch.setattr("gprofiler.profilers.nsys.subprocess.run", fake_run)
     assert nsys_trace_to_timeline_events(nsys, rep, tmp_path / "work") is None
 
 
@@ -632,8 +643,8 @@ def _install_session_nsys(tmp_path: Path, monkeypatch, seen: list, metrics_help:
             )
         return mock.Mock(returncode=0, stdout=b"ok")
 
-    monkeypatch.setattr("gprofiler.nsys_profiler.subprocess.run", fake_run)
-    monkeypatch.setattr("gprofiler.nsys_profiler.find_nsys", lambda explicit_path=None: nsys)
+    monkeypatch.setattr("gprofiler.profilers.nsys.subprocess.run", fake_run)
+    monkeypatch.setattr("gprofiler.profilers.nsys.find_nsys", lambda explicit_path=None: nsys)
     return nsys
 
 
@@ -723,12 +734,12 @@ def test_collection_waits_out_the_configured_duration(tmp_path: Path, monkeypatc
     seen = []
     _install_session_nsys(tmp_path, monkeypatch, seen)
     clock = {"t": 0.0}
-    monkeypatch.setattr("gprofiler.nsys_profiler.time.monotonic", lambda: clock["t"])
+    monkeypatch.setattr("gprofiler.profilers.nsys.time.monotonic", lambda: clock["t"])
 
     def fake_sleep(seconds):
         clock["t"] += seconds
 
-    monkeypatch.setattr("gprofiler.nsys_profiler.time.sleep", fake_sleep)
+    monkeypatch.setattr("gprofiler.profilers.nsys.time.sleep", fake_sleep)
 
     html = collect_nsys_adhoc_html(
         duration_sec=30,
@@ -754,8 +765,8 @@ def test_missing_session_lists_sessions_and_does_not_launch(tmp_path: Path, monk
             return mock.Mock(returncode=0, stdout=b"ID TIME STATE LAUNCH NAME\n")
         return mock.Mock(returncode=1, stdout=b"no session named gprofiler-cuda-burn")
 
-    monkeypatch.setattr("gprofiler.nsys_profiler.subprocess.run", fake_run)
-    monkeypatch.setattr("gprofiler.nsys_profiler.find_nsys", lambda explicit_path=None: nsys)
+    monkeypatch.setattr("gprofiler.profilers.nsys.subprocess.run", fake_run)
+    monkeypatch.setattr("gprofiler.profilers.nsys.find_nsys", lambda explicit_path=None: nsys)
 
     html = collect_nsys_adhoc_html(
         duration_sec=30,
@@ -771,7 +782,7 @@ def test_missing_session_lists_sessions_and_does_not_launch(tmp_path: Path, monk
 
 def test_second_start_while_collecting_is_refused(tmp_path: Path, monkeypatch):
     reset_nsys_launch_session()
-    from gprofiler.nsys_profiler import _nsys_launch_session
+    from gprofiler.profilers.nsys import _nsys_launch_session
 
     seen = []
     nsys = _install_session_nsys(tmp_path, monkeypatch, seen)
@@ -784,23 +795,23 @@ def test_second_start_while_collecting_is_refused(tmp_path: Path, monkeypatch):
 
 
 def test_idle_status_text_is_not_collecting():
-    from gprofiler.nsys_profiler import _status_is_collecting
+    from gprofiler.profilers.nsys import _status_is_collecting
 
     assert _status_is_collecting("collecting data")
     assert not _status_is_collecting("start executed. use the 'launch' command to start the collection")
 
 
 def test_host_nsys_argv_unchanged_when_mount_namespace_matches(monkeypatch):
-    monkeypatch.setattr("gprofiler.nsys_profiler._in_separate_mount_namespace", lambda: False)
-    monkeypatch.setattr("gprofiler.nsys_profiler._nsys_launch_target", lambda: None)
+    monkeypatch.setattr("gprofiler.profilers.nsys._in_separate_mount_namespace", lambda: False)
+    monkeypatch.setattr("gprofiler.profilers.nsys._nsys_launch_target", lambda: None)
     assert host_nsys_argv(["/usr/bin/nsys", "sessions", "list"]) == ["/usr/bin/nsys", "sessions", "list"]
 
 
 def test_host_nsys_argv_enters_host_mount_namespace_as_session_owner(monkeypatch):
-    monkeypatch.setattr("gprofiler.nsys_profiler._in_separate_mount_namespace", lambda: True)
-    monkeypatch.setattr("gprofiler.nsys_profiler._nsys_launch_target", lambda: None)
-    monkeypatch.setattr("gprofiler.nsys_profiler._host_session_owner", lambda: (24394, 100))
-    monkeypatch.setattr("gprofiler.nsys_profiler.shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr("gprofiler.profilers.nsys._in_separate_mount_namespace", lambda: True)
+    monkeypatch.setattr("gprofiler.profilers.nsys._nsys_launch_target", lambda: None)
+    monkeypatch.setattr("gprofiler.profilers.nsys._host_session_owner", lambda: (24394, 100))
+    monkeypatch.setattr("gprofiler.profilers.nsys.shutil.which", lambda name: f"/usr/bin/{name}")
     argv = host_nsys_argv(["/opt/nvidia/nsys", "start", "--session=gprofiler-cuda-burn"])
     assert argv == [
         "nsenter",
@@ -823,15 +834,15 @@ def test_host_nsys_argv_enters_host_mount_namespace_as_session_owner(monkeypatch
 
 def test_exec_nsys_drops_agent_temp_dir_vars(monkeypatch):
     # nsys finds sessions under its temp dir; the agent's values would hide the client's session.
-    from gprofiler.nsys_profiler import _exec_nsys
+    from gprofiler.profilers.nsys import _exec_nsys
 
     monkeypatch.setenv("TMPDIR", "/tmp/gprofiler_tmp")
     monkeypatch.setenv("TEMP", '{"ip": "10.1.33.0", "port": 9192}')
     monkeypatch.setenv("TMP", "/tmp/gprofiler_tmp")
     monkeypatch.setenv("TEMPDIR", "/tmp/gprofiler_tmp")
-    monkeypatch.setattr("gprofiler.nsys_profiler._in_separate_mount_namespace", lambda: False)
-    monkeypatch.setattr("gprofiler.nsys_profiler._nsys_launch_target", lambda: None)
-    with mock.patch("gprofiler.nsys_profiler.subprocess.run") as run:
+    monkeypatch.setattr("gprofiler.profilers.nsys._in_separate_mount_namespace", lambda: False)
+    monkeypatch.setattr("gprofiler.profilers.nsys._nsys_launch_target", lambda: None)
+    with mock.patch("gprofiler.profilers.nsys.subprocess.run") as run:
         _exec_nsys(["/usr/bin/nsys", "sessions", "list"], timeout=5)
     env = run.call_args.kwargs["env"]
     assert not {"TMPDIR", "TMP", "TEMP", "TEMPDIR"} & env.keys()
@@ -855,7 +866,7 @@ def _launch_target(**overrides) -> _NsysLaunchTarget:
 
 
 def test_is_nsys_launch_argv_matches_launch_only():
-    from gprofiler.nsys_profiler import _is_nsys_launch_argv
+    from gprofiler.profilers.nsys import _is_nsys_launch_argv
 
     assert _is_nsys_launch_argv(["/nsys/pkg/opt/nvidia/nsight-systems/2026.3.2/bin/nsys", "launch", "--session-new=p2p"])
     assert not _is_nsys_launch_argv(["/usr/bin/nsys", "profile", "-t", "cuda"])
@@ -864,8 +875,8 @@ def test_is_nsys_launch_argv_matches_launch_only():
 
 
 def test_host_nsys_argv_enters_launch_namespace(monkeypatch):
-    monkeypatch.setattr("gprofiler.nsys_profiler._nsys_launch_target", lambda: _launch_target())
-    monkeypatch.setattr("gprofiler.nsys_profiler.shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr("gprofiler.profilers.nsys._nsys_launch_target", lambda: _launch_target())
+    monkeypatch.setattr("gprofiler.profilers.nsys.shutil.which", lambda name: f"/usr/bin/{name}")
     argv = host_nsys_argv(["/opt/nvidia/nsys", "sessions", "list"])
     assert argv == [
         "nsenter",
@@ -884,10 +895,10 @@ def test_host_nsys_argv_enters_launch_namespace(monkeypatch):
 
 def test_host_nsys_argv_enters_ipc_namespace_alone(monkeypatch):
     monkeypatch.setattr(
-        "gprofiler.nsys_profiler._nsys_launch_target",
+        "gprofiler.profilers.nsys._nsys_launch_target",
         lambda: _launch_target(foreign_mount=False, foreign_pid=False, foreign_ipc=True, foreign_net=False),
     )
-    monkeypatch.setattr("gprofiler.nsys_profiler.shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr("gprofiler.profilers.nsys.shutil.which", lambda name: f"/usr/bin/{name}")
     argv = host_nsys_argv(["/opt/nvidia/nsys", "start", "--session=p2p"])
     assert argv == [
         "nsenter",
@@ -903,10 +914,10 @@ def test_host_nsys_argv_enters_ipc_namespace_alone(monkeypatch):
 
 def test_host_nsys_argv_setpriv_inside_launch_namespace(monkeypatch):
     monkeypatch.setattr(
-        "gprofiler.nsys_profiler._nsys_launch_target",
+        "gprofiler.profilers.nsys._nsys_launch_target",
         lambda: _launch_target(uid=1000, gid=1000),
     )
-    monkeypatch.setattr("gprofiler.nsys_profiler.shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr("gprofiler.profilers.nsys.shutil.which", lambda name: f"/usr/bin/{name}")
     argv = host_nsys_argv(["/opt/nvidia/nsys", "start", "--session=p2p"])
     assert argv[:8] == ["nsenter", "--target=4242", "--mount", "--ipc", "--net", "--pid", "--wd", "--"]
     assert argv[8:] == [
@@ -926,15 +937,15 @@ def test_host_nsys_argv_setpriv_inside_launch_namespace(monkeypatch):
 
 
 def test_exec_nsys_passes_launch_tmpdir(monkeypatch):
-    from gprofiler.nsys_profiler import _exec_nsys
+    from gprofiler.profilers.nsys import _exec_nsys
 
     monkeypatch.setenv("TMPDIR", "/tmp/gprofiler_tmp")
     monkeypatch.setenv("TEMP", '{"ip": "10.1.33.0", "port": 9192}')
     monkeypatch.setattr(
-        "gprofiler.nsys_profiler._nsys_launch_target",
+        "gprofiler.profilers.nsys._nsys_launch_target",
         lambda: _launch_target(foreign_mount=False, foreign_pid=False, foreign_ipc=False, foreign_net=False),
     )
-    with mock.patch("gprofiler.nsys_profiler.subprocess.run") as run:
+    with mock.patch("gprofiler.profilers.nsys.subprocess.run") as run:
         _exec_nsys(["/usr/bin/nsys", "sessions", "list"], timeout=5)
     env = run.call_args.kwargs["env"]
     assert env["TMPDIR"] == "/nsys/tmp"
@@ -947,7 +958,7 @@ def test_find_nsys_prefers_explicit_over_launch_process(monkeypatch, tmp_path: P
     fake.write_text("#!/bin/sh\n")
     fake.chmod(0o755)
     monkeypatch.delenv("NSYS_PATH", raising=False)
-    monkeypatch.setattr("gprofiler.nsys_profiler._nsys_launch_target", lambda: _launch_target())
+    monkeypatch.setattr("gprofiler.profilers.nsys._nsys_launch_target", lambda: _launch_target())
     found = find_nsys(str(fake))
     assert found == fake.resolve()
 
@@ -955,7 +966,7 @@ def test_find_nsys_prefers_explicit_over_launch_process(monkeypatch, tmp_path: P
 def test_find_nsys_uses_launch_exe_when_host_binary_missing(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.delenv("NSYS_PATH", raising=False)
-    monkeypatch.setattr("gprofiler.nsys_profiler._nsys_launch_target", lambda: _launch_target())
+    monkeypatch.setattr("gprofiler.profilers.nsys._nsys_launch_target", lambda: _launch_target())
     assert find_nsys(None) == Path("/nsys/nsys")
 
 
@@ -965,7 +976,7 @@ def test_pull_launch_outputs_copies_report(tmp_path: Path, monkeypatch):
     remote = Path(str(root) + str(local_dir))
     remote.mkdir(parents=True)
     (remote / "gprofiler_nsys_capture.nsys-rep").write_bytes(b"rep")
-    monkeypatch.setattr("gprofiler.nsys_profiler._launch_fs_root", lambda: root)
+    monkeypatch.setattr("gprofiler.profilers.nsys._launch_fs_root", lambda: root)
     _pull_launch_outputs(local_dir)
     assert (local_dir / "gprofiler_nsys_capture.nsys-rep").read_bytes() == b"rep"
 
@@ -1007,8 +1018,8 @@ def test_list_nsys_sessions_parses_and_caches(monkeypatch):
         text = "ID TIME STATE LAUNCH NAME\n1 07:51 Collection 1 gprofiler-cuda-burn\n"
         return mock.Mock(returncode=0, stdout=text.encode())
 
-    monkeypatch.setattr("gprofiler.nsys_profiler.find_nsys", lambda explicit_path=None: Path("/usr/bin/nsys"))
-    monkeypatch.setattr("gprofiler.nsys_profiler._exec_nsys", fake_exec)
+    monkeypatch.setattr("gprofiler.profilers.nsys.find_nsys", lambda explicit_path=None: Path("/usr/bin/nsys"))
+    monkeypatch.setattr("gprofiler.profilers.nsys._exec_nsys", fake_exec)
     expected = [{"name": "gprofiler-cuda-burn", "state": "Collection"}]
     assert list_nsys_sessions() == expected
     assert list_nsys_sessions() == expected
@@ -1018,16 +1029,16 @@ def test_list_nsys_sessions_parses_and_caches(monkeypatch):
 
 def test_list_nsys_sessions_clears_report_when_nsys_is_missing(monkeypatch):
     reset_nsys_sessions_cache()
-    monkeypatch.setattr("gprofiler.nsys_profiler.find_nsys", lambda explicit_path=None: None)
+    monkeypatch.setattr("gprofiler.profilers.nsys.find_nsys", lambda explicit_path=None: None)
     assert list_nsys_sessions() == []
     reset_nsys_sessions_cache()
 
 
 def test_list_nsys_sessions_clears_report_when_list_fails(monkeypatch):
     reset_nsys_sessions_cache()
-    monkeypatch.setattr("gprofiler.nsys_profiler.find_nsys", lambda explicit_path=None: Path("/usr/bin/nsys"))
+    monkeypatch.setattr("gprofiler.profilers.nsys.find_nsys", lambda explicit_path=None: Path("/usr/bin/nsys"))
     monkeypatch.setattr(
-        "gprofiler.nsys_profiler._exec_nsys",
+        "gprofiler.profilers.nsys._exec_nsys",
         lambda cmd, timeout: mock.Mock(returncode=1, stdout=b"nsys: command failed"),
     )
     assert list_nsys_sessions() == []

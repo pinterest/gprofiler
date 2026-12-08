@@ -219,7 +219,7 @@ class HeartbeatClient:
             inventory_metadata = self.heartbeat_metadata_collector.collect()
             nsys_sessions = None
             try:
-                from gprofiler.nsys_profiler import list_nsys_sessions
+                from gprofiler.profilers.nsys import list_nsys_sessions
 
                 nsys_sessions = list_nsys_sessions()
             except Exception:

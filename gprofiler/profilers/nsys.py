@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence
 
-from gprofiler.nsys_kernel_summary import (
+from gprofiler.utils.nsys_kernel_summary import (
     KERNEL_EXPORT_TABLES,
     KERNEL_NAME_ID_COLUMN,
     KERNEL_TABLE,
@@ -58,6 +58,13 @@ NSYS_LAUNCH_SESSION = "gprofiler-cuda-burn"
 # `nsys stats --force-export` and `nsys export` convert the whole report to SQLite.
 # A 5s capture of a busy model server (78 MB, 2.8M events) takes over 3 minutes.
 NSYS_EXPORT_TIMEOUT_SEC = 900
+# How long the main thread waits, after CPU profiling returns, for the GPU flamegraph.
+# The wait returns as soon as the HTML is ready and the elapsed seconds are logged,
+# so a run under this ceiling shows which shorter budget would have been enough.
+# Measured on Yu's model server (~400MB report, 60s capture):
+#   kernel summary finished in 749s
+#   kernel export hit NSYS_EXPORT_TIMEOUT_SEC, then the runtime fallback took 161s (1080s total)
+NSYS_GPU_HTML_WAIT_SEC = 18 * 60
 # `nsys start --gpu-metrics-frequency` is in Hz. The tool rejects values outside this range.
 NSYS_GPU_METRICS_MIN_HZ = 10
 NSYS_GPU_METRICS_MAX_HZ = 200_000
