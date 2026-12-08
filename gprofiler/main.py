@@ -53,7 +53,7 @@ from gprofiler.consts import CPU_PROFILING_MODE
 from gprofiler.containers_client import ContainerNamesClient
 from gprofiler.diagnostics import log_diagnostics, set_diagnostics
 from gprofiler.dynamic_profiling_management.heartbeat import DynamicGProfilerManager, HeartbeatClient
-from gprofiler.exceptions import APIError, NoProfilersEnabledError
+from gprofiler.exceptions import APIError, NoProfilersEnabledError, StopEventSetException
 from gprofiler.gprofiler_types import (
     ProcessToProfileData,
     UserArgs,
@@ -193,6 +193,9 @@ class GProfiler:
         self._nsys_timeline = bool(user_args.get("nsys_timeline", False))
         self._nsys_timeline_stacks = bool(user_args.get("nsys_timeline_stacks", False))
         self._nsys_upload_rep = bool(user_args.get("nsys_upload_rep", False))
+        self._nsys_capture_mode = user_args.get("nsys_capture_mode") or "launch"
+        self._nsys_session = user_args.get("nsys_session") or None
+        self._frequency = int(user_args.get("frequency") or DEFAULT_SAMPLING_FREQUENCY)
         self._nsys_thread: Optional[threading.Thread] = None
         self._nsys_html: Optional[str] = None
         self._nsys_rep_path: Optional[Path] = None
@@ -420,14 +423,16 @@ class GProfiler:
 
     def _run_nsys_capture_background(self) -> None:
         """Collect nsys GPU flamegraph HTML while CPU profilers run."""
+        started = time.monotonic()
         try:
-            from gprofiler.nsys_profiler import collect_nsys_adhoc_html
+            from gprofiler.profilers.nsys import collect_nsys_adhoc_html
+
+            # Label the GPU flamegraph with the time actually collected. Stop
+            # Profiling can end the session before the configured duration.
+            window_start = datetime.datetime.utcnow()
 
             def _gen(collapsed: str) -> Optional[str]:
-                # Approximate window; labels only.
-                end = datetime.datetime.utcnow()
-                start = end - datetime.timedelta(seconds=self._duration)
-                return self._generate_flamegraph_html(collapsed, start, end)
+                return self._generate_flamegraph_html(collapsed, window_start, datetime.datetime.utcnow())
 
             def _keep_rep(rep: Path) -> None:
                 self._nsys_rep_path = rep
@@ -441,10 +446,29 @@ class GProfiler:
                 timeline=self._nsys_timeline,
                 timeline_stacks=self._nsys_timeline_stacks,
                 on_rep=_keep_rep if self._nsys_upload_rep else None,
+                capture_mode=self._nsys_capture_mode,
+                session_name=self._nsys_session,
+                frequency=self._frequency,
+                max_processes=self._profiler_state.max_processes_per_profiler,
             )
             self._nsys_html = html
+            elapsed = time.monotonic() - started
+            if html:
+                logger.info(
+                    "Background nsys GPU capture produced HTML in %.0fs from thread start (%d bytes)",
+                    elapsed,
+                    len(html),
+                )
+            else:
+                logger.info(
+                    "Background nsys GPU capture finished in %.0fs from thread start with no GPU HTML",
+                    elapsed,
+                )
         except Exception:
-            logger.exception("Background nsys GPU capture failed")
+            logger.exception(
+                "Background nsys GPU capture failed after %.0fs",
+                time.monotonic() - started,
+            )
             self._nsys_html = None
 
     def _upload_nsys_rep(self, start_time: datetime.datetime) -> None:
@@ -518,6 +542,9 @@ class GProfiler:
 
         try:
             system_result = system_future.result()
+        except StopEventSetException:
+            logger.info("Profiling stopped during the snapshot; finishing the open nsys collection")
+            system_result = {}
         except Exception:
             logger.critical(
                 "Running perf failed; consider running gProfiler with '--perf-mode disabled' to avoid using perf",
@@ -596,18 +623,44 @@ class GProfiler:
                 logger.info("Generated flamegraph HTML for profile data")
 
         # Prefer nsys GPU HTML for Adhoc when enable_nsys produced a capture.
+        # The upload uses that HTML whenever it is ready inside the wait, so the
+        # plotted flamegraph is the GPU one and the nsys-* Studio tags stay on.
         if self._enable_nsys:
+            from gprofiler.profilers.nsys import NSYS_GPU_HTML_WAIT_SEC, without_nsys_perf_event_tags
+
             if self._nsys_thread is not None and self._nsys_thread.is_alive():
-                logger.info("Waiting for background nsys GPU capture to finish...")
-                self._nsys_thread.join(timeout=max(60, self._duration + 120))
+                logger.info(
+                    "Waiting up to %ds for background nsys GPU capture to finish...",
+                    NSYS_GPU_HTML_WAIT_SEC,
+                )
+                wait_started = time.monotonic()
+                self._nsys_thread.join(timeout=NSYS_GPU_HTML_WAIT_SEC)
+                waited = time.monotonic() - wait_started
+                if self._nsys_thread.is_alive():
+                    logger.warning(
+                        "Background nsys GPU capture still running after %.0fs (budget %ds)",
+                        waited,
+                        NSYS_GPU_HTML_WAIT_SEC,
+                    )
+                else:
+                    logger.info(
+                        "Background nsys GPU capture finished after waiting %.0fs (budget %ds)",
+                        waited,
+                        NSYS_GPU_HTML_WAIT_SEC,
+                    )
             if self._nsys_html:
                 kind = "CPU/GPU timeline" if self._nsys_timeline else "GPU flamegraph"
-                logger.info(f"Using nsys {kind} HTML for upload (preferred over CPU)")
+                logger.info(
+                    "Using nsys %s HTML for upload (%d bytes, preferred over CPU)",
+                    kind,
+                    len(self._nsys_html),
+                )
                 flamegraph_html = self._nsys_html
             else:
-                from gprofiler.nsys_profiler import without_nsys_perf_event_tags
-
-                logger.warning("enable_nsys was set but no GPU HTML was produced; keeping CPU flamegraph if any")
+                logger.warning(
+                    "enable_nsys was set but no GPU HTML was produced within %ds; keeping CPU flamegraph if any",
+                    NSYS_GPU_HTML_WAIT_SEC,
+                )
                 metadata = without_nsys_perf_event_tags(metadata)
 
         if NoopProfiler.is_noop_profiler(self.system_profiler):
@@ -1449,6 +1502,23 @@ def parse_cmd_args() -> configargparse.Namespace:
         help="With --enable-nsys and --upload-results, also upload the raw .nsys-rep "
         "capture to the Performance Studio so it can be downloaded and opened in "
         "NVIDIA Nsight Systems. Reports can be large (tens to hundreds of MB).",
+    )
+    nsys_options.add_argument(
+        "--nsys-capture-mode",
+        choices=("launch",),
+        default="launch",
+        dest="nsys_capture_mode",
+        help="Attach to a client-created nsys session. "
+        "Start Profiling runs `nsys start` for the requested duration. "
+        "Stop Profiling runs `nsys stop` early. The agent does not launch the workload.",
+    )
+    nsys_options.add_argument(
+        "--nsys-session",
+        type=str,
+        dest="nsys_session",
+        default=None,
+        help="nsys session to attach to (from `nsys sessions list`). "
+        "Default: gprofiler-cuda-burn. The client must already have created it with `nsys launch`.",
     )
 
     args = parser.parse_args()

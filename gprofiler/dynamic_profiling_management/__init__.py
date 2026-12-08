@@ -108,7 +108,7 @@ def create_profiler_args(
 
     # NVIDIA nsys GPU capture (host-detect; not bundled — see docs/NSYS_GPU_PROFILING.md)
     if combined_config.get("enable_nsys", False):
-        from gprofiler.nsys_profiler import find_nsys
+        from gprofiler.profilers.nsys import find_nsys
 
         new_args.enable_nsys = True
         nsys_path = combined_config.get("nsys_path") or None
@@ -119,7 +119,18 @@ def create_profiler_args(
             new_args.nsys_timeline = bool(combined_config.get("nsys_timeline", False))
             new_args.nsys_timeline_stacks = bool(combined_config.get("nsys_timeline_stacks", False))
             new_args.nsys_upload_rep = bool(combined_config.get("nsys_upload_rep", False))
-            logger.info(f"enable_nsys: using nsys at {found}")
+            capture_mode = combined_config.get("nsys_capture_mode") or "launch"
+            if capture_mode != "launch":
+                logger.warning("nsys_capture_mode %r is not supported; using launch", capture_mode)
+                capture_mode = "launch"
+            new_args.nsys_capture_mode = capture_mode
+            from gprofiler.profilers.nsys import resolve_nsys_session_name
+
+            new_args.nsys_session = resolve_nsys_session_name(combined_config.get("nsys_session"))
+            logger.info(
+                f"enable_nsys: using nsys at {found}; attaching to session {new_args.nsys_session} "
+                f"(capture_mode={capture_mode})"
+            )
         else:
             logger.error(
                 "enable_nsys set but nsys not found on host "
