@@ -331,6 +331,13 @@ runtime_image_listing: Dict[str, Dict[str, Dict[str, Any]]] = {
         "15-musl": dict(buildargs={"NODE_IMAGE_TAG": ":15-alpine"}),
         "16-glibc": dict(buildargs={"NODE_IMAGE_TAG": ":16-slim"}),
         "16-musl": dict(buildargs={"NODE_IMAGE_TAG": ":16-alpine"}),
+        "20-glibc": dict(buildargs={"NODE_IMAGE_TAG": ":20-slim"}),
+        "20-musl": dict(buildargs={"NODE_IMAGE_TAG": ":20-alpine"}),
+        "22-glibc": dict(buildargs={"NODE_IMAGE_TAG": ":22-slim"}),
+        "22-musl": dict(buildargs={"NODE_IMAGE_TAG": ":22-alpine"}),
+        "24-glibc": dict(buildargs={"NODE_IMAGE_TAG": ":24-slim"}),
+        "24-musl": dict(buildargs={"NODE_IMAGE_TAG": ":24-alpine"}),
+        "24-esm": dict(buildargs={"NODE_IMAGE_TAG": ":24-slim", "NODE_APP": "fibonacci.mjs"}),
     },
     "php": {
         "": {},

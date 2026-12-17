@@ -48,4 +48,29 @@ for node_major_version in {12..16}; do
     rm -rf "$MODULE_PATH/build"
 done
 rm -rf "$NAN_PATH"
+
+# Node >= 20 headers need a newer nan and a compiler newer than the one used for the versions above
+# (C++17 for Node 20/22, C++20 for Node 24), so these are built with a separate nan and toolset.
+MODERN_NAN_VERSION=2.30.0
+NAN_PATH=/tmp/modern-nan
+mkdir -p "$NAN_PATH"
+curl -L "https://github.com/nodejs/nan/archive/refs/tags/v$MODERN_NAN_VERSION.tar.gz" | tar -xz -C "$NAN_PATH" --strip-components=1
+for toolset in /opt/rh/devtoolset-11 /opt/rh/gcc-toolset-11; do
+    if [ -f "$toolset/enable" ]; then
+        set +u
+        # shellcheck disable=SC1091 # installed by node_builder_glibc_env.sh
+        source "$toolset/enable"
+        set -u
+    fi
+done
+for node_major_version in 20 22 24; do
+    node-gyp configure --target="$node_major_version.0.0"
+    node-gyp build --target="$node_major_version.0.0"
+    mkdir -p "$BUILD_TARGET_DIR/$GIT_REV/$node_major_version"
+    cp "$MODULE_PATH/linux-perf.js" "$BUILD_TARGET_DIR/$GIT_REV/$node_major_version/."
+    mkdir -p "$BUILD_TARGET_DIR/$GIT_REV/$node_major_version/build/Release"
+    cp "$MODULE_PATH/build/Release/linux-perf.node" "$BUILD_TARGET_DIR/$GIT_REV/$node_major_version/build/Release/linux-perf.node"
+    rm -rf "$MODULE_PATH/build"
+done
+rm -rf "$NAN_PATH"
 echo -n "$GIT_REV" > $BUILD_TARGET_DIR/version
