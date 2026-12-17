@@ -218,6 +218,9 @@ def _apply_profiler_configs(new_args: configargparse.Namespace, profiler_configs
         new_args.dotnet_mode = "disabled"
     if profiler_configs.get("nodejs_perf") == "disabled":
         new_args.nodejs_mode = "none"
+        # The perf profiler reads these flags, which main.py derives from nodejs_mode only at startup.
+        new_args.perf_node_attach = False
+        new_args.perf_inject = False
 
 
 def create_gprofiler_instance(args: configargparse.Namespace) -> Optional["GProfiler"]:

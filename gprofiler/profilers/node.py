@@ -44,6 +44,15 @@ logger = get_logger_adapter(__name__)
 _FILE_NOT_FOUND_ERROR = "No such file or directory"
 _NODE_MODULE_PATH_MARKER = "/node/module/"
 
+# process.mainModule is undefined when the entrypoint is an ES module. process.getBuiltinModule (Node >= 20.16, 22.3)
+# works for both CommonJS and ES module entrypoints, and shares the CommonJS module cache with
+# process.mainModule.require.
+_JS_REQUIRE = (
+    '(typeof(process.getBuiltinModule) === "function"'
+    ' ? process.getBuiltinModule("module").createRequire("/")'
+    " : process.mainModule.require)"
+)
+
 
 class NodeDebuggerUrlNotFound(Exception):
     pass
@@ -127,7 +136,10 @@ def _get_debugger_url() -> str:
 def _evaluate_js_command(sock: WebSocket, command: str, expected_result: ResultType) -> Any:
     # Check if process or process.mainModule in command, and if it is, check if it is defined in js context
     if "process.mainModule" in command:
-        command = f'typeof(process.mainModule) === "undefined" ? "process undefined" : {command}'
+        command = (
+            'typeof(process.mainModule) === "undefined" && typeof(process.getBuiltinModule) !== "function"'
+            f' ? "process undefined" : {command}'
+        )
     if "process" in command:
         command = f'typeof(process) === "undefined" ? "process undefined" : {command}'
     cdp_request = {
@@ -167,7 +179,7 @@ def _evaluate_js_command(sock: WebSocket, command: str, expected_result: ResultT
 
 def _change_dso_state(sock: WebSocket, module_path: str, action: str, pid: int) -> None:
     assert action in ("start", "stop"), "_change_dso_state supports only start and stop actions"
-    command = f'process.mainModule.require("{os.path.join(module_path, "linux-perf.js")}").{action}()'
+    command = f'{_JS_REQUIRE}("{os.path.join(module_path, "linux-perf.js")}").{action}()'
     logger.debug("Changing DSO state", action=action, pid=pid, module_path=module_path)
     _evaluate_js_command(sock, command, ResultType.BOOLEAN)
 
@@ -181,7 +193,7 @@ def _close_debugger(sock: WebSocket) -> None:
 
 
 def _validate_ns_node(sock: WebSocket, expected_ns_link_name: str) -> None:
-    command = 'process.mainModule.require("fs").readlinkSync("/proc/self/ns/pid")'
+    command = f'{_JS_REQUIRE}("fs").readlinkSync("/proc/self/ns/pid")'
     actual_ns_link_name = cast(str, _evaluate_js_command(sock, command, ResultType.STRING))
     assert (
         actual_ns_link_name == expected_ns_link_name

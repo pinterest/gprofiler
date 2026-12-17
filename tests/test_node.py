@@ -134,6 +134,13 @@ def test_twoprocesses_nodejs_attach_maps(
         "15-musl",
         "16-glibc",
         "16-musl",
+        "20-glibc",
+        "20-musl",
+        "22-glibc",
+        "22-musl",
+        "24-glibc",
+        "24-musl",
+        "24-esm",
     ],
 )
 @pytest.mark.parametrize("profiler_type", ["attach-maps"])

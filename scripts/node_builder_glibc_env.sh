@@ -33,3 +33,10 @@ yum install -y openssl-devel bzip2-devel
 if [ "$(uname -m)" = "aarch64" ]; then
     yum install -y libstdc++-static
 fi
+
+# newer gcc for building against Node >= 20 headers, see build_node_package.sh
+if grep -q "CentOS Linux 7" /etc/os-release; then
+    yum install -y devtoolset-11-gcc-c++
+elif grep -q "CentOS Linux 8" /etc/os-release; then
+    yum install -y gcc-toolset-11-gcc-c++ gcc-toolset-11-libstdc++-devel
+fi
